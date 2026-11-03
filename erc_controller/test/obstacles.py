@@ -35,6 +35,8 @@ FOV_DEG = 60.0
 MAX_RANGE_M = 3.0
 N_BINS = 25
 FOOTPRINT_W = 0.25          # MINI+ track, spec sheet
+DROP_REACH_M = 1.5          # erc_perception.height_grid grid_drop_far_m / grid_drop_half_fov_deg
+DROP_HALF_FOV_DEG = 35.0
 
 
 class Segment:
@@ -65,6 +67,12 @@ class Segment:
         if t1 < 0.0 or not (0.0 <= t2 <= 1.0) or t1 > max_t:
             return math.inf
         return t1
+
+
+class Ledge(Segment):
+    """A drop-off along the line (a ledge, stairs going down): nothing stands up, so the profile does not see it
+    (drop_detection off) and the 2.5D grid sees the floor end there and nothing past it. Crossing it is a hit."""
+    ledge = True
 
 
 class Disc:
@@ -113,7 +121,7 @@ def _range_cap(bearings_deg):
 
 
 def profile(x, y, theta, obstacles, rng=None, n_bins=N_BINS, fov_deg=FOV_DEG,
-            max_range=MAX_RANGE_M, miss_rate=0.03, noise_m=0.08):
+            max_range=MAX_RANGE_M, miss_rate=0.03, noise_m=0.08, drops=False):
     """Free distance per bearing bin, as the perception stack would report it.
 
     `miss_rate` is the 3% of the measured check where >=1 m of verified clear
@@ -129,10 +137,18 @@ def profile(x, y, theta, obstacles, rng=None, n_bins=N_BINS, fov_deg=FOV_DEG,
     caps = _range_cap(centres)
 
     free = np.empty(n_bins)
+    # A ledge is invisible to the profile, unless it is the 2.5D grid's (drops): the floor ending within
+    # height_grid's drop reach ahead then reads as an obstacle at the lip, as grid_profile reports it.
+    standing = [ob for ob in obstacles if not getattr(ob, 'ledge', False)]
+    ledges = [ob for ob in obstacles if getattr(ob, 'ledge', False)] if drops else []
     for i, b in enumerate(centres):
         ang = theta + math.radians(b)
         d = np.array([math.cos(ang), math.sin(ang)])
-        hit = min((ob.ray_hit(o, d, max_range) for ob in obstacles), default=math.inf)
+        hit = min((ob.ray_hit(o, d, max_range) for ob in standing), default=math.inf)
+        if ledges and abs(b) <= DROP_HALF_FOV_DEG:
+            edge = min(ob.ray_hit(o, d, max_range) for ob in ledges)
+            if edge <= DROP_REACH_M:
+                hit = min(hit, edge)
         hit = min(hit, caps[i])                       # cannot see past its own range
         if math.isfinite(hit) and hit < caps[i] - 1e-6:
             if rng.random() < miss_rate:
@@ -145,6 +161,43 @@ def profile(x, y, theta, obstacles, rng=None, n_bins=N_BINS, fov_deg=FOV_DEG,
     # which matters because the measured periphery caps at ~1.7 m and would
     # otherwise read as a permanent obstacle at the edges of the view.
     return centres, free, caps
+
+
+def cells(x, y, theta, obstacles, rng=None, res=0.10, half_fov_deg=50.0, max_range=3.5, blind_m=0.25,
+          ray_step_deg=0.5, miss_rate=0.03, noise_m=0.05):
+    """The 2.5D grid erc_perception.height_grid would report from a given pose: (cx forward, cy left, obstacle)
+    per seen cell, rover frame.
+
+    Real frames (3-nov, the Galileo ramp, bridge and tower) see the floor in a wedge of about +-50 deg out to
+    the grid's 3.5 m, except behind what stands up: so here, rays every ray_step_deg out to the first thing
+    they hit; the cells they cross are ground, the cell they stop in is an obstacle, nothing beyond. The
+    camera does not show the first blind_m. As in profile(), an obstacle cell is missed miss_rate of the time
+    and placed noise_m off."""
+    rng = rng or np.random.default_rng(0)
+    o = np.array([x, y], float)
+    ground, hits = set(), []
+    steps = np.arange(blind_m, max_range, 0.5 * res)
+    for b in np.arange(-half_fov_deg, half_fov_deg + 1e-9, ray_step_deg):
+        a = math.radians(b)
+        d = np.array([math.cos(theta + a), math.sin(theta + a)])
+        hit = min((ob.ray_hit(o, d, max_range) for ob in obstacles if not getattr(ob, 'ledge', False)),
+                  default=math.inf)
+        edge = min((ob.ray_hit(o, d, max_range) for ob in obstacles if getattr(ob, 'ledge', False)),
+                   default=math.inf)
+        for s in steps[steps < min(hit, edge, max_range) - 0.5 * res]:
+            ground.add((int(math.floor(s * math.cos(a) / res)), int(math.floor(s * math.sin(a) / res))))
+        if edge < hit:
+            continue                       # the floor ends at the lip: nothing beyond it shows
+        if math.isfinite(hit) and hit < max_range and rng.random() >= miss_rate:
+            h = hit + rng.normal(0.0, noise_m)
+            hits.append((int(math.floor(h * math.cos(a) / res)), int(math.floor(h * math.sin(a) / res))))
+    hits = set(hits)
+    ground -= hits
+    keys = list(ground) + list(hits)
+    if not keys:
+        return np.zeros(0), np.zeros(0), np.zeros(0, bool)
+    k = np.array(keys, float)
+    return (k[:, 0] + 0.5) * res, (k[:, 1] + 0.5) * res, np.array([False] * len(ground) + [True] * len(hits))
 
 
 def selftest(verbose=True):

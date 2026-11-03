@@ -31,6 +31,11 @@ Arguments:
                                abruptly -- raised edges, stairs going down -- as
                                an obstacle. Stops at the top of descents and
                                hills too: for parks/plazas, not rolling grass.
+    height_grid:=false|true   (unidepth) free_space_node's 2.5D grid (erc_perception height_grid.py, 3-nov):
+                               publishes /erc/height_cells and makes /erc/free_space the profile the grid
+                               implies -- no phantom at the foot of a ramp, and where the floor stops
+                               showing (a drop) reads as an obstacle, so leave drop_detection false. Run
+                               checkpoint_controller_node with -p map_source:=cells to map the cells.
     debug_images:=true|false  (default true) free_space_node also publishes what it saw, for Foxglove:
                                /erc/perception/overlay/compressed (the ground green, obstacles red) and
                                /erc/perception/depth/compressed (distance along the ground)
@@ -148,6 +153,9 @@ def generate_launch_description():
                               description="free_space_node (unidepth): 'slope' (outdoor) or 'plane'"),
         DeclareLaunchArgument('ground_fit_from', default_value='0.75',
                               description='free_space_node: fit the ground plane below this fraction of the image'),
+        DeclareLaunchArgument('height_grid', default_value='false',
+                              description="free_space_node (unidepth): the 2.5D grid -> /erc/height_cells, "
+                                          "and /erc/free_space from it"),
         DeclareLaunchArgument('people', default_value='true',
                               description="YOLO26 'person' -> /erc/objects: checkpoint_controller_node "
                                           'waits for someone in the way and keeps them off its local map'),
@@ -213,7 +221,8 @@ def generate_launch_description():
                           'drop_detection': LaunchConfiguration('drop_detection'),
                           'ground_model': LaunchConfiguration('ground_model'),
                           'ground_fit_from': LaunchConfiguration('ground_fit_from'),
-                          'debug_images': LaunchConfiguration('debug_images')}.items(),
+                          'debug_images': LaunchConfiguration('debug_images'),
+                          'height_grid': LaunchConfiguration('height_grid')}.items(),
         condition=IfCondition(LaunchConfiguration('perception')))
 
     # people only (no plants outdoors); ranged from free_space_node's distance image (unidepth), or

@@ -26,7 +26,8 @@ CONFIGS = ('carrot', 'ss', 'lp', 'lp+ss')
 
 
 def run(scenario, seed, config='lp+ss', carrot_m=1.5, ss=None, lp=None, model=None,
-        record=False, override=None, recovery=None, proximity_m=None, map_pose='gps', backoff=None):
+        record=False, override=None, recovery=None, proximity_m=None, map_pose='gps', backoff=None,
+        map_source='profile'):
     """One mission. ss / lp: parameter overrides for SideStep / LocalReplanner.
 
     Returns (Result, SideStep or None). Result.trace['planner'] is the last leg's
@@ -42,5 +43,6 @@ def run(scenario, seed, config='lp+ss', carrot_m=1.5, ss=None, lp=None, model=No
     local = dict(lp or {}) if 'lp' in config else None
     result = cs.simulate(cs.SCENARIOS[scenario], params, model or cs.RoverModel(), seed=seed,
                          node=node, node_defaults=defaults, override=sidestep, local=local,
-                         record=record, recovery=recovery, map_pose=map_pose, backoff=backoff)
+                         record=record, recovery=recovery, map_pose=map_pose, backoff=backoff,
+                         map_source=map_source)
     return result, sidestep

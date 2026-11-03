@@ -389,6 +389,10 @@ SCENARIOS = {
                            obs.Segment((-1.0, -2.0), (1.0, -2.0)), obs.Segment((-1.0, 14.0), (3.5, 14.0)),
                            obs.Segment((-1.0, 14.0), (-1.0, 14.6)), obs.Disc((-2.4, 15.0), 0.3),
                            obs.Segment((1.0, 11.0), (3.5, 11.0))], time_limit_s=420.0),
+    # A drop-off across the route (3-nov): a ledge with a way round past its end. The profile does not see it
+    # (drop_detection off); the 2.5D grid sees the floor end at the lip.
+    "ledge": Scenario("ledge", (0.0, 0.0, 0.0), [[(20.0, 0.0)]],
+                      [obs.Ledge((8.0, -6.0), (8.0, 1.5))], time_limit_s=300.0),
     # Two walkways: a dead end on the near side, the way through on the far side.
     "dead_end": Scenario("dead_end", (0.0, 0.0, 0.0), [[(14.0, 0.0)]],
                          [obs.Segment((6.0, -3.0), (6.0, 8.0)), obs.Segment((6.0, 8.0), (3.0, 8.0)),
@@ -480,8 +484,11 @@ def plan_for_deviation(delta, goal_bearing, params):
 
 def simulate(scenario: Scenario, params: dict, model: RoverModel, seed: int, record=False,
              dt=0.02, node=None, node_defaults=None, avoid=None, stop=None, override=None,
-             local=None, recovery=None, map_pose='gps', odom_scale_sigma=0.03, backoff=None):
-    """map_pose: where the local map puts the rover, as checkpoint_controller_node's local_map_pose --
+             local=None, recovery=None, map_pose='gps', odom_scale_sigma=0.03, backoff=None,
+             map_source='profile'):
+    """map_source: what the local map is fed -- 'profile' the polar profile (obstacles.profile), 'cells' the
+    2.5D grid (obstacles.cells, as checkpoint_controller_node's map_source cells).
+    map_pose: where the local map puts the rover, as checkpoint_controller_node's local_map_pose --
     'gps' the position estimate, 'odom' local_planner.OdomPose on a simulated odometry (the true motion,
     its distance off by a per-run scale drawn with odom_scale_sigma) along the estimated heading.
     backoff: None, or a dict of local_recovery.BACKOFF_DEFAULTS -> the node's backoff reflex.
@@ -534,6 +541,7 @@ def simulate(scenario: Scenario, params: dict, model: RoverModel, seed: int, rec
     hit = False
     min_clearance = float('inf')
     world = list(getattr(scenario, 'obstacles', []) or [])
+    drops = map_source == 'cells'      # free_space_node's profile from the grid reports where the floor ends
     planner = None
     replans = 0
     local_notes = []
@@ -624,10 +632,14 @@ def simulate(scenario: Scenario, params: dict, model: RoverModel, seed: int, rec
                     if planner is not None and world:
                         # the map is built from the ESTIMATED pose, perception
                         # from the true one -- as on the rover
-                        pb, pf, pc = obs.profile(rover.x, rover.y, rover.theta, world, rng)
+                        pb, pf, pc = obs.profile(rover.x, rover.y, rover.theta, world, rng, drops=drops)
                         if bo is not None:
                             bo.profile(t, pb, np.where(pf < pc - 1e-3, pf, np.inf))
-                        planner.observe(t, mx, my, etheta, pb, pf, pf < pc - 1e-3)
+                        if map_source == 'cells':
+                            gx_, gy_, go_ = obs.cells(rover.x, rover.y, rover.theta, world, rng)
+                            planner.observe_cells(t, mx, my, etheta, gx_, gy_, go_)
+                        else:
+                            planner.observe(t, mx, my, etheta, pb, pf, pf < pc - 1e-3)
                         new_pts, note = (None, '') if (rec is not None and rec.active) else \
                             planner.check(t, mx, my, pts, cum, s_proj)
                         if note:
@@ -700,7 +712,7 @@ def simulate(scenario: Scenario, params: dict, model: RoverModel, seed: int, rec
                 if avoid is not None and world:
                     # Perception sees the world from where the rover actually is.
                     bearings_deg, free, caps = obs.profile(rover.x, rover.y, rover.theta,
-                                                           world, rng)
+                                                           world, rng, drops=drops)
                     delta = avoid(bearings_deg, free, bearing, caps)
                     chunk = plan_for_deviation(delta, bearing, params)
                 waypoint = chunk[4]
@@ -710,14 +722,14 @@ def simulate(scenario: Scenario, params: dict, model: RoverModel, seed: int, rec
                     # erc_controller.sidestep.SideStep (or a whole drive, `drives`: it runs with no
                     # obstacles too, e.g. reactive_drive): fed estimated heading and
                     # position, as the node would be; perception from the truth
-                    ob, of, _oc = obs.profile(rover.x, rover.y, rover.theta, world, rng)
+                    ob, of, _oc = obs.profile(rover.x, rover.y, rover.theta, world, rng, drops=drops)
                     v, w, _note, resumed = override.step(t, etheta, (cur[0], cur[1]),
                                                          ob, of, v, w, bearing)
                     if resumed:
                         controller.reset()
                 if stop is not None and world and v > 0.0:
                     # carrot_controller_node's obstacle_stop: brake, never steer
-                    sb, sf, _sc = obs.profile(rover.x, rover.y, rover.theta, world, rng)
+                    sb, sf, _sc = obs.profile(rover.x, rover.y, rover.theta, world, rng, drops=drops)
                     if stop(sb, sf):
                         v, w = 0.0, 0.0
                 ticks.append((t, leg_index, mode, bearing, math.atan2(waypoint[1], waypoint[0]), v, w))

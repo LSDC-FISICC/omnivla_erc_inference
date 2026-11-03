@@ -60,7 +60,7 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from geometry_msgs.msg import PointStamped, PoseStamped, TransformStamped, Twist
 from nav_msgs.msg import OccupancyGrid, Odometry, Path
-from sensor_msgs.msg import Imu, LaserScan, NavSatFix
+from sensor_msgs.msg import Imu, LaserScan, NavSatFix, PointCloud2
 from std_msgs.msg import Bool, Float32, String
 
 from erc_controller_msgs.action import StartMission
@@ -267,6 +267,13 @@ class CheckpointControllerNode(Node):
         # inside a wall 14 % of the time with the GPS pose and 2 % with this one. The legs of a mission then
         # share one frame (the first leg's), so keep_map carries the map over as it is.
         self.declare_parameter('local_map_pose', 'gps')
+        # What the local map is built from. 'profile': /erc/free_space, one range per bearing (as before).
+        # 'cells': erc_perception's 2.5D grid on height_cells_topic (free_space_node height_grid:=true): every
+        # seen cell, ground or obstacle, and the floor just ahead that does not show (a drop) as an obstacle
+        # (local_planner.LocalCostmap.update_cells). 3-nov, Galileo: the profile put a phantom at the foot of
+        # every ramp and left the rest of what the camera saw out of the map.
+        self.declare_parameter('map_source', 'profile')
+        self.declare_parameter('height_cells_topic', '/erc/height_cells')
         self.declare_parameter('odom_topic', '/erc/odometry/local')
         self.declare_parameter('odom_pose.gps_tau_s', 20.0)
         # leg_local's parent in TF, so the local map shows in any display frame (Foxglove's default is not
@@ -382,6 +389,12 @@ class CheckpointControllerNode(Node):
                 Odometry, self._param('odom_topic'), self._odom_callback, 50)
         self._scan_sub = self.create_subscription(
             LaserScan, self._param('free_space_topic'), self._scan_callback, 10)
+        if self._param('map_source') not in ('profile', 'cells'):
+            raise ValueError(f"map_source must be 'profile' or 'cells', not {self._param('map_source')!r}")
+        self._grids = []               # 2.5D grids not yet folded into the local map (map_source cells)
+        if self._param('map_source') == 'cells':
+            self._cells_sub = self.create_subscription(
+                PointCloud2, self._param('height_cells_topic'), self._cells_callback, 10)
         self._debug_sub = self.create_subscription(
             String, self._param('debug_topic'), self._debug_callback, 10)
         self._anchored_sub = self.create_subscription(
@@ -490,6 +503,20 @@ class CheckpointControllerNode(Node):
                 # the loop in _follow_route drains these within ~0.1 s
                 self._scans.append((time.monotonic(), msg, self._heading_deg))
                 del self._scans[:-10]
+
+    def _cells_callback(self, msg: PointCloud2):
+        """free_space_node's 2.5D grid (x, y, z, top, obstacle as float32): queued with the heading of its
+        arrival, as the profiles are."""
+        names = [f.name for f in msg.fields]
+        if msg.width == 0 or 'obstacle' not in names:
+            return
+        a = np.frombuffer(bytes(msg.data), np.float32).reshape(msg.width * msg.height, len(names))
+        with self._lock:
+            if self._mission_active and self._param('local_replan'):
+                self._grids.append((time.monotonic(), msg.header.stamp, a[:, names.index('x')].copy(),
+                                    a[:, names.index('y')].copy(), a[:, names.index('obstacle')] > 0.5,
+                                    self._heading_deg))
+                del self._grids[:-10]
 
     def _frame_time(self, stamp):
         """A message stamp (ROS time of the camera frame) on the monotonic clock this node keeps."""
@@ -945,6 +972,7 @@ class CheckpointControllerNode(Node):
             extra_lethal = self._static_lethal(frame, shift=self._odom_pose.corr if odom else None)
             with self._lock:
                 self._scans.clear()
+                self._grids.clear()
             self.get_logger().info(
                 f'Local replanning ON; leg frame origin ({frame[0]:.8f}, {frame[1]:.8f}), '
                 f'map {replanner.map.w}x{replanner.map.h} cells, static OSM costmap '
@@ -982,6 +1010,7 @@ class CheckpointControllerNode(Node):
                                 pts, **{n: self._param(f'local.{n}') for n in local_planner.DEFAULTS})
                             self._mission_map = (replanner, frame)
                             self._scans.clear()
+                            self._grids.clear()
                             self.get_logger().warn('Heading (re-)anchored mid-leg: local map cleared.')
                     if self._current_lat is not None and self._current_lon is not None:
                         east, north = latlon_to_local(frame, self._current_lat, self._current_lon)
@@ -1151,8 +1180,15 @@ class CheckpointControllerNode(Node):
         """Fold pending scans into the map, then maybe replan. Called with the lock held.
         -> (new route pts or None, the planner's note)."""
         scans, self._scans = self._scans, []
-        for _t, scan, heading_deg in scans:
+        grids, self._grids = self._grids, []
+        for _t, stamp, cx, cy, obstacle, heading_deg in grids:
             if heading_deg is None:
+                continue
+            yaw = math.radians(90.0 - heading_deg)
+            keep = self._people_mask.filter_cells(self._frame_time(stamp), yaw, cx, cy)
+            replanner.observe_cells(_t, east, north, yaw, cx[keep], cy[keep], obstacle[keep])
+        for _t, scan, heading_deg in scans:
+            if heading_deg is None or self._param('map_source') == 'cells':
                 continue
             r = np.asarray(scan.ranges, float)
             bearings = np.degrees(scan.angle_min + np.arange(len(r)) * scan.angle_increment)

@@ -102,6 +102,13 @@ DEFAULTS = dict(
                               # rejoin point either. Without it the target landed inside the
                               # unseen part of a flower bed and A* answered "no path" over and
                               # over (controller_sim gardens, 28-sept: np up to 42 per run)
+    # The 2.5D grid (update_cells, erc_perception.height_grid): the floor just ahead, well inside the camera's
+    # view, that the grid does not show is not there -- it dropped away (stairs down, a ledge) or crests. Each
+    # grid that misses a cell of that wedge adds void_logodds to it; seen floor takes it back off.
+    void_near_m=0.35,
+    void_far_m=1.5,           # within this the floor always has pixels enough (3-nov frames: >= 24 per cell at 2 m)
+    void_half_fov_deg=35.0,
+    void_logodds=0.9,         # two grids in a row make it occupied (occupied_logodds 1.5), as two hits do
 )
 
 
@@ -177,6 +184,54 @@ class LocalCostmap:
         self.travel.flat[idx] = self.odometer
         np.clip(self.L, p['min_logodds'], p['max_logodds'], out=self.L)
         self._dist = None
+
+    def update_cells(self, x, y, yaw, cx, cy, obstacle):
+        """One 2.5D grid (erc_perception.height_grid) seen from (x, y) with ENU yaw (rad): cell centres cx
+        forward, cy left of the rover (m), obstacle[i] True for a step or a raised cell.
+
+        Obstacle cells add hit evidence, ground cells free evidence (a map cell with both in the same grid
+        counts the hit only), and the floor just ahead that the grid left out adds void evidence (DEFAULTS
+        void_*). Nothing else changes: what the camera did not look at stays as it was."""
+        p = self.p
+        res = p['resolution_m']
+        cx, cy = np.asarray(cx, float), np.asarray(cy, float)
+        obstacle = np.asarray(obstacle, bool)
+        c, s = math.cos(yaw), math.sin(yaw)
+
+        def flat(fx, fy):
+            """Rover-frame points -> flat map indices (those inside the map)."""
+            rows, cols = self.cell(x + c * fx - s * fy, y + s * fx + c * fy)
+            ok = self._inside(rows, cols)
+            return rows[ok] * self.w + cols[ok], ok
+
+        idx, ok = flat(cx, cy)
+        hit = np.unique(idx[obstacle[ok]])
+        free = np.setdiff1d(np.unique(idx[~obstacle[ok]]), hit, assume_unique=True)
+        # the wedge just ahead that the camera always shows, sampled finer than the map -- along each bearing
+        # only up to the first obstacle: what a wall hides is not a drop
+        step = 2.0
+        r = np.arange(p['void_near_m'], p['void_far_m'] + 1e-9, 0.25 * res)
+        deg = np.arange(-p['void_half_fov_deg'], p['void_half_fov_deg'] + 1e-9, step)
+        first = np.full(len(deg), np.inf)
+        if obstacle.any():
+            k = np.round((np.degrees(np.arctan2(cy[obstacle], cx[obstacle])) + p['void_half_fov_deg']) / step)
+            k = k.astype(int)
+            ok_k = (k >= 0) & (k < len(deg))
+            np.minimum.at(first, k[ok_k], np.hypot(cx[obstacle], cy[obstacle])[ok_k] - 0.5 * res)
+        a = np.radians(deg)
+        R, A = np.meshgrid(r, a, indexing='ij')
+        open_ = R < first[None, :]
+        wedge, _ = flat((R * np.cos(A))[open_], (R * np.sin(A))[open_])
+        void = np.setdiff1d(np.unique(wedge), idx)
+        self.L.flat[free] += p['free_logodds']
+        self.L.flat[hit] += p['hit_logodds']
+        self.L.flat[void] += p['void_logodds']
+        both = np.concatenate([free, hit, void])
+        self.seen.flat[both] = True
+        self.travel.flat[both] = self.odometer
+        np.clip(self.L, p['min_logodds'], p['max_logodds'], out=self.L)
+        self._dist = None
+        return len(void)
 
     def drive(self, x, y, radius):
         """The rover is at (x, y): the cells within radius that are not occupied become its trail (free,
@@ -504,17 +559,37 @@ class LocalReplanner:
 
     def observe(self, t, x, y, yaw, bearings_deg, ranges, hit):
         """Integrate one profile unless the heading is moving too fast to trust."""
+        if not self._turn_ok(t, yaw):
+            self.skipped_scans += 1
+            return False
+        if self.p['trail_m'] > 0.0:
+            self.map.drive(x, y, self.p['trail_m'])
+        self.map.update(x, y, yaw, bearings_deg, ranges, hit)
+        self.scans += 1
+        return True
+
+    def observe_cells(self, t, x, y, yaw, cx, cy, obstacle):
+        """Integrate one 2.5D grid (LocalCostmap.update_cells) unless the heading moves too fast to trust.
+
+        No trail here (trail_m is the profile's): it kept the way back down from a raised area open when the
+        profile read it as a drop from above. The grid never reports a drop as a hit, and a trail drawn on a
+        drifting dead-reckoned pose cut a permanent hole in a wall the rover had brushed (controller_sim
+        walkway, 3-nov)."""
+        if not self._turn_ok(t, yaw):
+            self.skipped_scans += 1
+            return False
+        self.map.update_cells(x, y, yaw, cx, cy, obstacle)
+        self.scans += 1
+        return True
+
+    def _turn_ok(self, t, yaw):
+        """False while the heading turns faster than max_turn_rate_dps (a lagged heading smears the scan)."""
         self._yaws = [(tt, a) for tt, a in self._yaws if t - tt <= 1.0] + [(t, yaw)]
         if len(self._yaws) >= 2 and self._yaws[-1][0] - self._yaws[0][0] > 0.3:
             (ta, a), (tb, b) = self._yaws[0], self._yaws[-1]
             d = (b - a + math.pi) % (2 * math.pi) - math.pi
             if abs(math.degrees(d)) / (tb - ta) > self.p['max_turn_rate_dps']:
-                self.skipped_scans += 1
                 return False
-        if self.p['trail_m'] > 0.0:
-            self.map.drive(x, y, self.p['trail_m'])
-        self.map.update(x, y, yaw, bearings_deg, ranges, hit)
-        self.scans += 1
         return True
 
     def check(self, t, x, y, pts, cum, s_proj, extra_lethal=None):

@@ -21,6 +21,7 @@ Configurations (what the launch would run):
                    (+look / +back: one of the two)
     <config>+wide  local.inflate_m 0.30 and local.map_fov_deg 80 (LP_WIDE); flags combine in any order
     <config>+turn  recovery.turnback_look; +trail local.trail_m 0.15 (30-oct evening); +i30 inflate_m 0.30
+    <config>+cells the local map fed the 2.5D grid of erc_perception.height_grid (map_source cells, 3-nov)
 --gps-sigma/--gps-tau set the position estimate's error (Gauss-Markov; the plants' default 0.2 m / 3 s
 is a good RTK-less fix; the Galileo plaza's wandered metres over tens of seconds, 30-oct).
 The reactive drive is the robot's own code (erc_controller/reactive_drive.py) through the same
@@ -97,7 +98,7 @@ def smoothness(res):
 def run(job):
     config, plant, scenario, seed, gps = job
     model = cs.RoverModel(**PLANTS[plant], **gps)
-    flags = {f for f in ('+fix', '+look', '+back', '+wide', '+turn', '+trail', '+i30') if f in config}
+    flags = {f for f in ('+fix', '+look', '+back', '+wide', '+turn', '+trail', '+i30', '+cells') if f in config}
     for f in flags:
         config = config.replace(f, '')
     look = bool(flags & {'+fix', '+look'})
@@ -124,7 +125,8 @@ def run(job):
                             4.0 if config.endswith('c4') else 1.5,
                             lp=lp, model=model, override=override,
                             recovery=rec if uses_lp else None, record=True,
-                            proximity_m=PROXIMITY, map_pose=map_pose, backoff=backoff)
+                            proximity_m=PROXIMITY, map_pose=map_pose, backoff=backoff,
+                            map_source='cells' if '+cells' in flags else 'profile')
     res.moving, res.stops_min = smoothness(res)
     res.trace = None                                  # not picklable back through the pool, not needed
     return job[0], plant, scenario, seed, res

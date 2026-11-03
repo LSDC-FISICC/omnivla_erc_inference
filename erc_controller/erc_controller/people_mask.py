@@ -67,6 +67,20 @@ class PeopleMask:
             r[k] = np.minimum(r[k], max(0.0, (q[4] or 0.0) - self.p['clear_m']))
         return r, h
 
+    def filter_cells(self, t, yaw, cx, cy):
+        """-> bool mask of the 2.5D grid's cells (cx forward, cy left of the rover, m) to KEEP: those within a
+        recent sighting's span, from clear_m before the person on (them and what they hide), are dropped."""
+        keep = np.ones(len(cx), bool)
+        near = [q for q in self.sightings if abs(t - q[0]) <= self.p['mask_s']]
+        if not near or len(cx) == 0:
+            return keep
+        b = np.degrees(np.arctan2(cy, cx))
+        r = np.hypot(cx, cy)
+        for q in near:
+            lo, hi = self.span(q, yaw)
+            keep &= ~((b >= lo) & (b <= hi) & (r >= max(0.0, (q[4] or 0.0) - self.p['clear_m'])))
+        return keep
+
     def _clear(self, m, x, y, yaw, right, left, rng):
         res = m.p['resolution_m']
         lo, hi = self.span((0.0, yaw, right, left, rng), yaw)
