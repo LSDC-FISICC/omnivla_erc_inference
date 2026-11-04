@@ -54,7 +54,7 @@ LP_CORRIDOR = dict(rejoin_respects_unseen=True, unseen_extend_m=0.1)
 LP_GOAL = dict(rejoin_respects_unseen=True, unseen_extend_m=0.1, goal_mode=True, keep_map=True)
 LP_GOAL_U5 = dict(LP_GOAL, unseen_weight=5.0)     # seen-free ground preferred more strongly over unseen
 REC = dict(explore=True, look=False)
-# 3-nov: forget what was seen more than 180 deg of turning ago; keep a route that is blocked further than
+# 3-nov: forget what was seen more than 360 deg of turning ago; keep a route that is blocked further than
 # keep_route_m ahead rather than switch to one turning more than switch_turn_deg away from it
 LP_KEEP = dict(forget_turn_deg=360.0, switch_turn_deg=90.0, keep_route_m=2.0)
 # 30-oct (Galileo): the planter-plaza exit (~1 m) and the gap at the ramp's top closed in the map with
