@@ -159,6 +159,14 @@ class RoverModel:
     avoid_every_s: float = 0.0
     avoid_s: float = 6.0
     avoid_deg: float = 25.0
+    # The heading while turning (3-nov, mission_galileo_1103_1707): gyro_gps integrates the gyro between GPS
+    # windows, and the IMU's bursts get each turn's size wrong by ~9 % (magcal_0917); turning in place nothing
+    # corrects it -- the same view of the bridge 107 s and ~600 deg of turning apart was 32 deg off. Off by
+    # default. The error grows by turn_scale_err x each signed turn (sign drawn per run) plus a random walk of
+    # turn_sigma_deg per sqrt(deg turned), and every gps_reanchor_m driven the GPS takes 70 % of it back.
+    turn_scale_err: float = 0.0
+    turn_sigma_deg: float = 0.0
+    gps_reanchor_m: float = 4.0
 
 
 class Rover:
@@ -209,12 +217,28 @@ class Localization:
         self._headings = deque()      # (t, heading) for heading_extra_latency_s
         self._held = None
         self._held_t = -math.inf
+        self._turn_err = 0.0          # rad, heading error from turning (turn_scale_err, turn_sigma_deg)
+        self._turn_sign = None        # drawn on first use: rng's stream stays as it was when this is off
+        self._theta_prev = None
+        self._driven = 0.0
 
     def update(self, t, dt, rover: Rover):
         a = math.exp(-dt / self.m.position_tau_s)
         self.err = a * self.err + math.sqrt(1 - a * a) * self.m.position_sigma_m * self.rng.standard_normal(2)
-        heading = rover.theta + math.radians(self.m.heading_bias_deg + self.m.heading_sigma_deg
-                                             * self.rng.standard_normal())
+        if self.m.turn_scale_err > 0.0 or self.m.turn_sigma_deg > 0.0:
+            if self._turn_sign is None:
+                self._turn_sign = 1.0 if self.rng.random() < 0.5 else -1.0
+            if self._theta_prev is not None:
+                d = mc.clip_angle(rover.theta - self._theta_prev)
+                self._turn_err += self._turn_sign * self.m.turn_scale_err * d + math.radians(
+                    self.m.turn_sigma_deg * math.sqrt(abs(math.degrees(d)))) * self.rng.standard_normal()
+            self._theta_prev = rover.theta
+            self._driven += abs(rover.v) * dt
+            if self._driven >= self.m.gps_reanchor_m:
+                self._driven = 0.0
+                self._turn_err *= 0.3
+        heading = rover.theta + self._turn_err + math.radians(self.m.heading_bias_deg + self.m.heading_sigma_deg
+                                                              * self.rng.standard_normal())
         if (self.m.heading_freeze_every_s > 0.0 and self._history
                 and t % self.m.heading_freeze_every_s < self.m.heading_freeze_s):
             heading = self._history[-1][3]
@@ -393,6 +417,11 @@ SCENARIOS = {
     # (drop_detection off); the 2.5D grid sees the floor end at the lip.
     "ledge": Scenario("ledge", (0.0, 0.0, 0.0), [[(20.0, 0.0)]],
                       [obs.Ledge((8.0, -6.0), (8.0, 1.5))], time_limit_s=300.0),
+    # The Galileo bridge (3-nov, mission_galileo_1103_1707): a 3 m bridge between railings, the checkpoint
+    # (with the day's GPS and heading error) beyond the left railing; the way is to the bridge's end, 16 m on.
+    "bridge": Scenario("bridge", (0.0, 0.0, 0.0), [[(10.0, 7.0)]],
+                       [obs.Segment((-3.0, 1.5), (16.0, 1.5)), obs.Segment((-3.0, -1.5), (16.0, -1.5)),
+                        obs.Segment((-3.0, -1.5), (-3.0, 1.5))], time_limit_s=420.0),
     # Two walkways: a dead end on the near side, the way through on the far side.
     "dead_end": Scenario("dead_end", (0.0, 0.0, 0.0), [[(14.0, 0.0)]],
                          [obs.Segment((6.0, -3.0), (6.0, 8.0)), obs.Segment((6.0, 8.0), (3.0, 8.0)),

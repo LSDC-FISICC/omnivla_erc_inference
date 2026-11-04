@@ -305,7 +305,8 @@ class CheckpointControllerNode(Node):
         # active -- up to anchor_drive_max_m. Any other source says true at once: nothing changes.
         # 0 disables the drive.
         self.declare_parameter('heading_anchored_topic', '/erc/heading_anchored')
-        self.declare_parameter('anchor_drive_max_m', 10.0)
+        # 12 m: heading_node gyro_gps anchors on a 6 m window needing 4.5 m of GPS track (3-nov)
+        self.declare_parameter('anchor_drive_max_m', 12.0)
         self.declare_parameter('anchor_drive_timeout_s', 60.0)
         # Tilt stop (20-oct). Outdoors the rover must drive up and down slopes -- the organisers' tracks
         # go to 18 deg -- so the stop is well above that: 25 deg from the attitude at mission start,

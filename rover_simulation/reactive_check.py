@@ -21,6 +21,8 @@ Configurations (what the launch would run):
                    (+look / +back: one of the two)
     <config>+wide  local.inflate_m 0.30 and local.map_fov_deg 80 (LP_WIDE); flags combine in any order
     <config>+turn  recovery.turnback_look; +trail local.trail_m 0.15 (30-oct evening); +i30 inflate_m 0.30
+    <config>+drift the heading drifts with turning (RoverModel turn_scale_err 0.09, turn_sigma_deg 0.5: 3-nov)
+    <config>+keep  local.forget_turn_deg and the route's turn hysteresis (LP_KEEP, 3-nov)
     <config>+cells the local map fed the 2.5D grid of erc_perception.height_grid (map_source cells, 3-nov)
 --gps-sigma/--gps-tau set the position estimate's error (Gauss-Markov; the plants' default 0.2 m / 3 s
 is a good RTK-less fix; the Galileo plaza's wandered metres over tens of seconds, 30-oct).
@@ -52,6 +54,9 @@ LP_CORRIDOR = dict(rejoin_respects_unseen=True, unseen_extend_m=0.1)
 LP_GOAL = dict(rejoin_respects_unseen=True, unseen_extend_m=0.1, goal_mode=True, keep_map=True)
 LP_GOAL_U5 = dict(LP_GOAL, unseen_weight=5.0)     # seen-free ground preferred more strongly over unseen
 REC = dict(explore=True, look=False)
+# 3-nov: forget what was seen more than 180 deg of turning ago; keep a route that is blocked further than
+# keep_route_m ahead rather than switch to one turning more than switch_turn_deg away from it
+LP_KEEP = dict(forget_turn_deg=360.0, switch_turn_deg=90.0, keep_route_m=2.0)
 # 30-oct (Galileo): the planter-plaza exit (~1 m) and the gap at the ramp's top closed in the map with
 # inflate_m 0.45 and the +-20 deg map; 0.30 and +-40 deg kept both open (map_pose_replay over the bags)
 LP_WIDE = dict(inflate_m=0.30, map_fov_deg=80.0)
@@ -97,8 +102,9 @@ def smoothness(res):
 
 def run(job):
     config, plant, scenario, seed, gps = job
-    model = cs.RoverModel(**PLANTS[plant], **gps)
-    flags = {f for f in ('+fix', '+look', '+back', '+wide', '+turn', '+trail', '+i30', '+cells') if f in config}
+    drift = dict(turn_scale_err=0.09, turn_sigma_deg=0.5) if '+drift' in config else {}
+    model = cs.RoverModel(**PLANTS[plant], **gps, **drift)
+    flags = {f for f in ('+fix', '+look', '+back', '+wide', '+turn', '+trail', '+i30', '+cells', '+drift', '+keep', '+forget', '+hyst') if f in config}
     for f in flags:
         config = config.replace(f, '')
     look = bool(flags & {'+fix', '+look'})
@@ -120,6 +126,12 @@ def run(job):
             lp = dict(lp, inflate_m=0.30)
         if '+trail' in flags:
             lp = dict(lp, trail_m=0.15)
+        if '+keep' in flags:
+            lp = dict(lp, **LP_KEEP)
+        if '+forget' in flags:
+            lp = dict(lp, forget_turn_deg=LP_KEEP['forget_turn_deg'])
+        if '+hyst' in flags:
+            lp = dict(lp, switch_turn_deg=LP_KEEP['switch_turn_deg'], keep_route_m=LP_KEEP['keep_route_m'])
         uses_lp = 'lp' in config or '+goal' in config
         res, _ = common.run(scenario, seed, 'lp' if uses_lp else 'carrot',
                             4.0 if config.endswith('c4') else 1.5,

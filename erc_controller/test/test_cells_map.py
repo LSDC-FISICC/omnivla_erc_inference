@@ -74,3 +74,41 @@ def test_people_cells_are_dropped():
     cx, cy = np.array([2.0, 1.0, 2.0]), np.array([0.0, 0.0, 1.5])
     keep = pm.filter_cells(0.1, 0.0, cx, cy)
     assert keep.tolist() == [False, True, True]
+
+
+def test_what_was_seen_a_half_turn_ago_is_forgotten():
+    r = lp.LocalReplanner([(0.0, 0.0), (10.0, 0.0)], forget_turn_deg=180.0)
+    for k in range(2):
+        r.observe_cells(float(k), 0.0, 0.0, 0.0, np.array([2.0]), np.array([0.0]), np.array([True]))
+    assert float(r.map.clearance_at(2.0, 0.0)[0]) == 0.0
+    # turn in place, slowly enough to keep integrating, looking at nothing new
+    t, yaw = 2.0, 0.0
+    while yaw < math.radians(200):
+        t += 1.0
+        yaw += math.radians(10)
+        r.observe_cells(t, 0.0, 0.0, yaw, np.zeros(0), np.zeros(0), np.zeros(0, bool))
+    assert r.map.rotation > 180.0
+    assert not r.map.seen[r.map.cell(2.0, 0.0)]
+
+
+def test_a_far_block_keeps_the_route_a_near_one_switches():
+    pts = np.array([(0.0, 0.0), (12.0, 0.0)])
+    cum = np.array([0.0, 12.0])
+    kw = dict(goal_mode=True, switch_turn_deg=90.0, keep_route_m=1.5, goal_replan_s=0.0)
+    r = lp.LocalReplanner(pts, **kw)
+    m = r.map
+    # a wall across the route 4 m ahead, open only BEHIND the rover (y = 3 above, the way round is back
+    # through x < 0): the new route leaves backwards
+    for x0, y0, x1, y1 in ((4.0, -6.0, 4.0, 6.0), (-1.0, -6.0, 4.0, -6.0), (-1.0, 1.0, 4.0, 1.0)):
+        n = int(max(abs(x1 - x0), abs(y1 - y0)) / 0.05) + 1
+        rr, cc = m.cell(np.linspace(x0, x1, n), np.linspace(y0, y1, n))
+        m.L[rr, cc] = m.p['max_logodds']
+        m.seen[rr, cc] = True
+    m._dist = None
+    new, note = r.check(0.0, 0.0, -0.5, pts, cum, 0.0)
+    assert new is None and 'keeping the route' in note
+    new, note = r.check(1.0, 0.0, -0.5, pts, cum, 0.0)
+    assert new is None and note == ''                # said once
+    # 1 m from the wall: blocked within keep_route_m, the new route is taken
+    new, note = r.check(2.0, 2.9, -0.5, pts, cum, 2.9)
+    assert new is not None and 'route blocked' in note

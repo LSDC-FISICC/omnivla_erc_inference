@@ -109,6 +109,17 @@ DEFAULTS = dict(
     void_far_m=1.5,           # within this the floor always has pixels enough (3-nov frames: >= 24 per cell at 2 m)
     void_half_fov_deg=35.0,
     void_logodds=0.9,         # two grids in a row make it occupied (occupied_logodds 1.5), as two hits do
+    # The heading drifts while the rover turns and nothing corrects it until it drives a GPS window
+    # (mission_galileo_1103_1707: 32 deg over ~600 deg of turning in place). What was mapped that many
+    # degrees of turning ago is drawn rotated against what is seen now: walls across the way. Cells last
+    # seen more than forget_turn_deg of turning ago go back to unseen. 0: never.
+    forget_turn_deg=0.0,
+    # Route hysteresis (goal mode): a new route that leaves in a direction more than switch_turn_deg from the
+    # current one's is only taken when the current is blocked within keep_route_m (or the rover is stuck);
+    # further away a block may be a wall drawn with a stale heading, and the next look settles it. Each
+    # switch of side was a sharp turn. 0: off.
+    switch_turn_deg=0.0,
+    keep_route_m=1.5,
 )
 
 
@@ -131,6 +142,10 @@ class LocalCostmap:
         self.travel = np.full((self.h, self.w), -np.inf, np.float32)
         self.odometer = 0.0
         self.trail = np.zeros((self.h, self.w), bool)   # driven over (LocalReplanner trail_m)
+        # the same for turning: degrees the rover had turned (|d yaw| summed) when each cell was last looked
+        # at, the owner keeping `rotation` up to date (LocalReplanner, forget_turn_deg)
+        self.turned = np.full((self.h, self.w), -np.inf, np.float32)
+        self.rotation = 0.0
 
     # -- geometry ----------------------------------------------------------
     def cell(self, x, y):
@@ -172,6 +187,7 @@ class LocalCostmap:
         self.L.flat[idx] += p['free_logodds']
         self.seen.flat[idx] = True
         self.travel.flat[idx] = self.odometer
+        self.turned.flat[idx] = self.rotation
         # hit evidence (never on the rover's own trail: it has been there)
         hx = x + np.cos(ang[hit]) * rng[hit]
         hy = y + np.sin(ang[hit]) * rng[hit]
@@ -182,6 +198,7 @@ class LocalCostmap:
         self.L.flat[idx] += p['hit_logodds']
         self.seen.flat[idx] = True
         self.travel.flat[idx] = self.odometer
+        self.turned.flat[idx] = self.rotation
         np.clip(self.L, p['min_logodds'], p['max_logodds'], out=self.L)
         self._dist = None
 
@@ -229,6 +246,7 @@ class LocalCostmap:
         both = np.concatenate([free, hit, void])
         self.seen.flat[both] = True
         self.travel.flat[both] = self.odometer
+        self.turned.flat[both] = self.rotation
         np.clip(self.L, p['min_logodds'], p['max_logodds'], out=self.L)
         self._dist = None
         return len(void)
@@ -266,6 +284,17 @@ class LocalCostmap:
             self._dist = None
         return n
 
+    def forget_turned(self, limit_deg):
+        """Cells last looked at more than limit_deg of turning ago go back to unseen -> how many."""
+        old = self.seen & (self.turned < self.rotation - limit_deg)
+        n = int(old.sum())
+        if n:
+            self.L[old] = 0.0
+            self.seen[old] = False
+            self.trail[old] = False
+            self._dist = None
+        return n
+
     def forget_beyond(self, x, y, radius):
         """Cells further than radius from (x, y) go back to unseen -> how many. A local map: what is
         far was drawn from a pose that has drifted since, and its leftovers -- a wall a metre off,
@@ -291,7 +320,8 @@ class LocalCostmap:
             return
         r0, r1 = max(0, -dr), min(self.h, self.h - dr)          # rows of the new grid that keep data
         c0, c1 = max(0, -dc), min(self.w, self.w - dc)
-        for name, fill in (('L', 0.0), ('seen', False), ('travel', -np.inf), ('trail', False)):
+        for name, fill in (('L', 0.0), ('seen', False), ('travel', -np.inf), ('trail', False),
+                           ('turned', -np.inf)):
             old = getattr(self, name)
             new = np.full_like(old, fill)
             if r1 > r0 and c1 > c0:
@@ -421,7 +451,9 @@ class LocalCostmap:
         self.seen[ok] = old.seen[orow[ok], ocol[ok]]
         self.travel[ok] = old.travel[orow[ok], ocol[ok]]
         self.trail[ok] = old.trail[orow[ok], ocol[ok]]
+        self.turned[ok] = old.turned[orow[ok], ocol[ok]]
         self.odometer = old.odometer
+        self.rotation = old.rotation
         self._dist = None
 
     def _clear_segment(self, a, b, need):
@@ -518,6 +550,21 @@ class OdomPose:
         return x - float(self.corr[0]), y - float(self.corr[1])
 
 
+def _leaving_angle(new, pts, cum, s_proj, look_m=1.0):
+    """Degrees between where a new route heads over its first look_m and where the current one does from
+    s_proj (None if either is too short to tell)."""
+    a, _ = route_points(np.asarray(new, float), np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(new, axis=0).T))]),
+                        0.0, look_m, look_m)
+    b, _ = route_points(np.asarray(pts, float), cum, s_proj, s_proj + look_m, look_m)
+    if len(a) < 2 or len(b) < 2:
+        return None
+    da, db = a[-1] - a[0], b[-1] - b[0]
+    if np.hypot(*da) < 0.3 or np.hypot(*db) < 0.3:
+        return None
+    d = math.atan2(da[1], da[0]) - math.atan2(db[1], db[0])
+    return abs(math.degrees((d + math.pi) % (2 * math.pi) - math.pi))
+
+
 def route_points(pts, cum, s0, s1, step):
     """Route positions (N, 2) and their arc lengths from s0 to s1."""
     s = np.arange(s0, min(s1, float(cum[-1])) + 1e-9, step)
@@ -551,6 +598,7 @@ class LocalReplanner:
         self._yaws = []            # (t, yaw) for the turn-rate gate
         self._progress = []        # (t, x, y) for the no-progress check (goal mode)
         self.stuck_marks = 0
+        self._keeping = False      # a turning route was refused (switch_turn_deg) since the last switch
         self._last_check = -math.inf
         self._last_plan = -math.inf
         self.replans = 0
@@ -583,7 +631,12 @@ class LocalReplanner:
         return True
 
     def _turn_ok(self, t, yaw):
-        """False while the heading turns faster than max_turn_rate_dps (a lagged heading smears the scan)."""
+        """False while the heading turns faster than max_turn_rate_dps (a lagged heading smears the scan).
+        Also keeps the map's `rotation` (degrees turned) and forgets by it (forget_turn_deg)."""
+        if self._yaws:
+            self.map.rotation += abs(math.degrees((yaw - self._yaws[-1][1] + math.pi) % (2 * math.pi) - math.pi))
+            if self.p['forget_turn_deg'] > 0.0:
+                self.map.forget_turned(self.p['forget_turn_deg'])
         self._yaws = [(tt, a) for tt, a in self._yaws if t - tt <= 1.0] + [(t, yaw)]
         if len(self._yaws) >= 2 and self._yaws[-1][0] - self._yaws[0][0] > 0.3:
             (ta, a), (tb, b) = self._yaws[0], self._yaws[-1]
@@ -685,6 +738,17 @@ class LocalReplanner:
         left = float(cum[-1]) - s_proj
         if not blocked.any() and not stuck and length > left - p['goal_switch_m']:
             return None, ''
+        if p['switch_turn_deg'] > 0.0 and not stuck:
+            near_block = blocked.any() and float(s[int(np.argmax(blocked))] - s_proj) <= p['keep_route_m']
+            turn = _leaving_angle(new, pts, cum, s_proj)
+            if not near_block and turn is not None and turn > p['switch_turn_deg']:
+                if self._keeping:
+                    return None, ''                   # said once per route
+                self._keeping = True
+                where = f'blocked {s[int(np.argmax(blocked))] - s_proj:.1f} m ahead' if blocked.any() else 'clear'
+                return None, (f'[local-plan] keeping the route ({where}): the new one leaves {turn:.0f} deg '
+                              f'off it')
+        self._keeping = False
         keep = np.concatenate([[True], np.hypot(*np.diff(new, axis=0).T) > 1e-3])
         new = new[keep]
         if len(new) < 2:
