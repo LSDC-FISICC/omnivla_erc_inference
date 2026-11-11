@@ -167,6 +167,9 @@ class RoverModel:
     turn_scale_err: float = 0.0
     turn_sigma_deg: float = 0.0
     gps_reanchor_m: float = 4.0
+    # ... and that 70 % is taken back at once (0, heading_node until 11-nov: steps of 10-80 deg on 6-nov) or
+    # at most this fast (heading_node gyro_gps correction_slew_dps)
+    reanchor_slew_dps: float = 0.0
 
 
 class Rover:
@@ -221,6 +224,7 @@ class Localization:
         self._turn_sign = None        # drawn on first use: rng's stream stays as it was when this is off
         self._theta_prev = None
         self._driven = 0.0
+        self._correction = 0.0        # rad still to take back at reanchor_slew_dps
 
     def update(self, t, dt, rover: Rover):
         a = math.exp(-dt / self.m.position_tau_s)
@@ -236,7 +240,15 @@ class Localization:
             self._driven += abs(rover.v) * dt
             if self._driven >= self.m.gps_reanchor_m:
                 self._driven = 0.0
-                self._turn_err *= 0.3
+                if self.m.reanchor_slew_dps > 0.0:
+                    self._correction = -0.7 * self._turn_err
+                else:
+                    self._turn_err *= 0.3
+            if self._correction:
+                step = min(abs(self._correction), math.radians(self.m.reanchor_slew_dps) * dt)
+                step = math.copysign(step, self._correction)
+                self._turn_err += step
+                self._correction -= step
         heading = rover.theta + self._turn_err + math.radians(self.m.heading_bias_deg + self.m.heading_sigma_deg
                                                               * self.rng.standard_normal())
         if (self.m.heading_freeze_every_s > 0.0 and self._history

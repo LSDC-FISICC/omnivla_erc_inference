@@ -276,6 +276,40 @@ def test_the_turn_already_commanded_is_not_commanded_again():
     assert ws[-1] < max(ws)
 
 
+def _pivot_modes(**kw):
+    """The goal 80 deg left, then (the rover turning, slower than predicted) 60, 50, 30 deg: the modes. The last
+    command is taken as still acting (25 deg predicted in flight), so it is 55, 35, 25, 5 deg from where it will point."""
+    d = ReactiveDrive(**kw)
+    open_ = np.full(len(BEARINGS), 3.0)
+    modes, t = [], 0.0
+    for goal in [80.0] * 3 + [60.0] * 3 + [50.0] * 3 + [30.0] * 3:
+        d.step(t, 0.0, (BEARINGS, open_, open_ < 2.95), 0.0, goal)
+        modes.append(d.info['mode'])
+        t += 2.0                                   # > delay_s: nothing in flight, as with a stalled turn
+    return modes
+
+
+def test_a_turn_in_place_is_finished_before_driving_on():
+    # mission_galileo_1106_*: pivots of 0.2-0.9 s, then a lurch forward at 60-70 deg off, then a pivot again
+    assert _pivot_modes()[1:] == ['drive'] * 11                 # default: none (indoor explore_search)
+    m = _pivot_modes(pivot_exit_deg=20.0)
+    assert m[:9] == ['pivot'] * 9 and m[9:] == ['drive'] * 3
+
+
+def test_a_blocked_turn_keeps_its_side_until_the_other_is_clearly_roomier():
+    # no heading has room (all under d_stop_m); the room per side is set directly: left 0.5 m, then right
+    # 0.1 m roomier than left -- 6-nov's blocked turns reversed 1.5-5.3 times a minute on differences like it
+    r = np.full(len(BEARINGS), 0.5)
+    for switch, expect in ((0.0, -1.0), (0.5, 1.0)):
+        d = ReactiveDrive(blocked_switch_m=switch)
+        d.room = lambda b, rr, hit, c: 0.5 if c > 0 else 0.3
+        d.step(0.0, 0.0, (BEARINGS, r, r < 2.95), 0.0, 0.0)
+        assert d.info['mode'] == 'blocked' and d._blocked > 0
+        d.room = lambda b, rr, hit, c: 0.5 if c > 0 else 0.6
+        d.step(0.2, 0.0, (BEARINGS, r, r < 2.95), 0.0, 0.0)
+        assert d.info['mode'] == 'blocked' and math.copysign(1.0, d._last[1]) == expect, switch
+
+
 def test_at_the_end_of_a_corridor_it_turns_right_and_not_back_the_way_it_came():
     m = mission(turn_preference='right')
     for k in range(40):                                  # 13 s along the corridor, +x, 0.25 m/s

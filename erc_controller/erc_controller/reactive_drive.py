@@ -22,7 +22,7 @@ Each tick:
            from where the rover WILL be pointing -- the turn since the frame plus what the
            commands in flight will still do -- not from where it pointed when the frame was taken.
   turn     w = k_heading x that error, rate-limited, within w_max. Beyond pivot_deg (the mission
-           wants to go back, say), it turns in place instead.
+           wants to go back, say), it turns in place instead, until within pivot_exit_deg.
   speed    v_max with d_full_m or more of room along the chosen heading, down to v_min as the room
            shrinks to d_stop_m and as the heading error grows; stopped below d_stop_m, and then it
            turns towards the roomier side.
@@ -51,6 +51,14 @@ DEFAULTS = dict(
     slow_turn_deg=45.0,     # the speed falls to v_min as the error approaches this
     pivot_deg=70.0,         # a bearing further off than this: turn in place
     pivot_w=0.30,
+    # ... and keep turning in place until it is within this (pivot_deg: no hysteresis, as before). Galileo,
+    # 6-nov (mission_galileo_1106_*): with none, the pivot ended as soon as the turn in flight brought the
+    # bearing under 70 deg, the drive lurched forward at v_min while turning, the slow moving turn left it
+    # over 70 again: pivots of 0.2-0.9 s, pivot -> drive -> pivot 2.4-28 times a minute.
+    pivot_exit_deg=70.0,
+    # in 'blocked', the other side has to have this much more room on average before the turn reverses
+    # (0: the roomier side every tick, as before; it flipped 1.5-5.3 times a minute on 6-nov)
+    blocked_switch_m=0.0,
     w_rate=0.8,             # rad/s^2: the commanded turn changes no faster
     delay_s=1.3,            # command -> motion, as one lag (dead time 0.65 + lags)
     k_w_moving=1.1,         # what the rover does with a commanded turn while moving ...
@@ -70,6 +78,8 @@ class ReactiveDrive:
         self._sent = []                  # (t, v, w) as returned
         self._prev_world = None          # world heading (deg) of the last choice
         self._last = (0.0, 0.0, None)    # v, w, t
+        self._pivot = 0.0                # sign of the turn in place under way (pivot_exit_deg), 0 = none
+        self._blocked = 0.0              # side the 'blocked' turn took, 0 = not blocked
         self.info = {}
 
     # -- geometry -------------------------------------------------------------
@@ -128,18 +138,35 @@ class ReactiveDrive:
         v_prev, w_prev, t_prev = self._last
         dt = 0.2 if t_prev is None else min(0.5, max(0.0, t - t_prev))
         mode = 'drive'
-        if abs(goal_err) > p['pivot_deg']:
-            v, w, mode = 0.0, math.copysign(p['pivot_w'], goal_err), 'pivot'
+        side = math.copysign(1.0, goal_err)
+        if self._pivot and p['pivot_exit_deg'] < p['pivot_deg'] and abs(goal_err) > p['pivot_exit_deg']:
+            # finishing a turn in place: the same way, unless the goal is now well past pivot_deg on the
+            # other side (not merely across the +-180 seam)
+            if side != self._pivot and p['pivot_deg'] < abs(goal_err) < 150.0:
+                self._pivot = side
+            v, w, mode = 0.0, self._pivot * p['pivot_w'], 'pivot'
+        elif abs(goal_err) > p['pivot_deg']:
+            self._pivot = side
+            v, w, mode = 0.0, side * p['pivot_w'], 'pivot'
         elif not ok.any():
             # nowhere to go along +-cand_deg: turn towards the roomier side, in place
             left, right = rooms[cands > 0].mean(), rooms[cands < 0].mean()
-            v, w, mode = 0.0, (p['pivot_w'] if left >= right else -p['pivot_w']), 'blocked'
+            if self._blocked > 0 and right - left <= p['blocked_switch_m']:
+                turn = 1.0
+            elif self._blocked < 0 and left - right < p['blocked_switch_m']:   # < : ties go left, as before
+                turn = -1.0
+            else:
+                turn = 1.0 if left >= right else -1.0
+            v, w, mode = 0.0, turn * p['pivot_w'], 'blocked'
         else:
             w = max(-p['w_max'], min(p['w_max'], p['k_heading'] * math.radians(err)))
             s_room = (room - p['d_stop_m']) / max(p['d_full_m'] - p['d_stop_m'], 1e-6)
             s_turn = 1.0 - abs(err) / p['slow_turn_deg']
             v = p['v_max'] * min(1.0, max(0.0, s_room)) * min(1.0, max(0.0, s_turn))
             v = max(p['v_min'], v)
+        if mode != 'pivot':
+            self._pivot = 0.0
+        self._blocked = math.copysign(1.0, w) if mode == 'blocked' else 0.0
         if mode == 'drive':
             dw = p['w_rate'] * dt
             w = max(w_prev - dw, min(w_prev + dw, w))

@@ -50,6 +50,11 @@ Arguments:
                                Needs perception:=true; with checkpoint_controller_node
                                local_replan:=true (a long obstacle across the route needs
                                the A* detour: rover_simulation/reactive_check.py).
+    pivot_exit_deg:=20  k_w_moving:=0.45  blocked_switch_m:=0.5   (drive_mode reactive) the turning of
+                               mission_galileo_1106_* (11-nov): a turn in place goes on until the bearing is
+                               within pivot_exit_deg (70: none, the pivot <-> drive chatter of 6-nov); the
+                               moving yaw gain measured on the Galileo plaza (indoors 1.1); in 'blocked' the
+                               other side needs this much more room before the turn reverses (0: never held).
     obstacle_sidestep:=false|true  instead of stopping for good: brake, turn ~60
                                deg in place (route's side if open), advance 1.3 m,
                                back to the carrot. Replaces obstacle_stop.
@@ -177,6 +182,12 @@ def generate_launch_description():
                               description='shadow heading from the camera yaw rate (/erc/heading_visual*)'),
         DeclareLaunchArgument('drive_mode', default_value='polar',
                               description="carrot_controller_node: 'polar' or 'reactive' (reactive_drive.py)"),
+        DeclareLaunchArgument('pivot_exit_deg', default_value='20.0',
+                              description='reactive: turn in place until the bearing is within this'),
+        DeclareLaunchArgument('k_w_moving', default_value='0.45',
+                              description='reactive: yaw gain while moving (Galileo plaza, 6-nov)'),
+        DeclareLaunchArgument('blocked_switch_m', default_value='0.5',
+                              description="reactive: room the other side needs to reverse a 'blocked' turn"),
     ]
 
     bridge = [
@@ -210,6 +221,9 @@ def generate_launch_description():
             'stop_distance_m': ParameterValue(LaunchConfiguration('stop_distance_m'), value_type=float),
             'obstacle_sidestep': ParameterValue(LaunchConfiguration('obstacle_sidestep'), value_type=bool),
             'drive_mode': LaunchConfiguration('drive_mode'),
+            'reactive.pivot_exit_deg': ParameterValue(LaunchConfiguration('pivot_exit_deg'), value_type=float),
+            'reactive.k_w_moving': ParameterValue(LaunchConfiguration('k_w_moving'), value_type=float),
+            'reactive.blocked_switch_m': ParameterValue(LaunchConfiguration('blocked_switch_m'), value_type=float),
         }])
 
     perception = IncludeLaunchDescription(

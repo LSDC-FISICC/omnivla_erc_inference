@@ -24,6 +24,14 @@ Configurations (what the launch would run):
     <config>+drift the heading drifts with turning (RoverModel turn_scale_err 0.09, turn_sigma_deg 0.5: 3-nov)
     <config>+keep  local.forget_turn_deg and the route's turn hysteresis (LP_KEEP, 3-nov)
     <config>+cells the local map fed the 2.5D grid of erc_perception.height_grid (map_source cells, 3-nov)
+    <config>+jump  +drift, harder (turn_scale_err 0.15, turn_sigma_deg 1.5): the 10-80 deg heading steps of 6-nov
+    <config>+slew  the GPS's correction of the drift taken back at 5 deg/s instead of at once (heading_node
+                   correction_slew_dps, 11-nov)
+    <config>+piv   ReactiveDrive pivot_exit_deg 20 (finish a turn in place); +bsw blocked_switch_m 0.5;
+                   +kw k_w_moving 0.45 (Galileo, 6-nov); +turns all three (11-nov)
+--plants galileo: mini with the turn measured on the Galileo plaza (6-nov): 0.45 moving, ~1.05 in place.
+Columns pivots/min and pdp/min (pivot -> drive under 3 s -> pivot) and wflips/min (sign changes of the commanded
+turn), means over the runs, measure the jerky turning of 6-nov.
 --gps-sigma/--gps-tau set the position estimate's error (Gauss-Markov; the plants' default 0.2 m / 3 s
 is a good RTK-less fix; the Galileo plaza's wandered metres over tens of seconds, 30-oct).
 The reactive drive is the robot's own code (erc_controller/reactive_drive.py) through the same
@@ -67,7 +75,12 @@ PLANTS = {
     'mini': dict(delay_s=0.65, tau_v=0.74, tau_w=0.62, k_v=1.07, k_w_moving=1.11, k_w_in_place=1.13,
                  v_breakaway=0.08, w_breakaway=0.12),
     'competition': {},
+    # mission_galileo_1106_*: steady commands, gyro 1 s later -- moving 0.39-0.53 (LS 0.51-0.53), in place at
+    # 0.30 0.97-1.10
+    'galileo': dict(delay_s=0.65, tau_v=0.74, tau_w=0.62, k_v=1.07, k_w_moving=0.45, k_w_in_place=1.05,
+                    v_breakaway=0.08, w_breakaway=0.12),
 }
+TURNS = dict(pivot_exit_deg=20.0, blocked_switch_m=0.5, k_w_moving=0.45)
 
 
 class ReactiveOverride:
@@ -80,6 +93,7 @@ class ReactiveOverride:
         # 'follow': never mid-manoeuvre, as carrot_controller_node reports it in reactive mode (no side-step):
         # the blocked-route recovery may take the rover
         self.state = 'follow'
+        self.modes = []                 # (t, mode) on every change, across resets
 
     def reset(self):
         self.d = ReactiveDrive(**self.kw)
@@ -88,7 +102,21 @@ class ReactiveOverride:
         caps = obs._range_cap(np.asarray(bearings, float))
         hit = np.asarray(free, float) < caps - 1e-3
         v, w = self.d.step(t, yaw, (bearings, free, hit), yaw, np.degrees(bearing))
+        mode = self.d.info.get('mode', '')
+        if not self.modes or self.modes[-1][1] != mode:
+            self.modes.append((t, mode))
         return v, w, '', False
+
+
+def turning(res, modes):
+    """(pivots a minute, pivot -> drive (<3 s) -> pivot a minute, sign changes of the commanded turn a minute)."""
+    minutes = max(res.time_s, 1.0) / 60.0
+    pivots = sum(m == 'pivot' for _t, m in modes)
+    pdp = sum(1 for a, b, c in zip(modes, modes[1:], modes[2:])
+              if a[1] == 'pivot' and b[1] == 'drive' and c[1] == 'pivot' and c[0] - b[0] < 3.0)
+    w = res.trace['out'][:, 1]
+    s = np.sign(w[np.abs(w) > 0.05])
+    return pivots / minutes, pdp / minutes, int(np.sum(s[1:] != s[:-1])) / minutes
 
 
 def smoothness(res):
@@ -103,10 +131,22 @@ def smoothness(res):
 def run(job):
     config, plant, scenario, seed, gps = job
     drift = dict(turn_scale_err=0.09, turn_sigma_deg=0.5) if '+drift' in config else {}
+    if '+jump' in config:
+        drift = dict(turn_scale_err=0.15, turn_sigma_deg=1.5)
+    if '+slew' in config:
+        drift['reanchor_slew_dps'] = 5.0
     model = cs.RoverModel(**PLANTS[plant], **gps, **drift)
-    flags = {f for f in ('+fix', '+look', '+back', '+wide', '+turn', '+trail', '+i30', '+cells', '+drift', '+keep', '+forget', '+hyst') if f in config}
-    for f in flags:
-        config = config.replace(f, '')
+    # longest first: '+turn' is a prefix of '+turns'
+    flags = set()
+    for f in ('+turns', '+fix', '+look', '+back', '+wide', '+turn', '+trail', '+i30', '+cells', '+drift', '+keep',
+              '+forget', '+hyst', '+jump', '+slew', '+piv', '+bsw', '+kw'):
+        if f in config:
+            flags.add(f)
+            config = config.replace(f, '')
+    drive = {}
+    for f, k in (('+piv', 'pivot_exit_deg'), ('+bsw', 'blocked_switch_m'), ('+kw', 'k_w_moving')):
+        if f in flags or '+turns' in flags:
+            drive[k] = TURNS[k]
     look = bool(flags & {'+fix', '+look'})
     back = bool(flags & {'+fix', '+back'})
     wide = '+wide' in flags
@@ -118,7 +158,7 @@ def run(job):
         res, _ = common.run(scenario, seed, 'lp+ss', 1.5, lp=LP, model=model, recovery=REC, record=True,
                             proximity_m=PROXIMITY, map_pose=map_pose)
     else:
-        override = ReactiveOverride()
+        override = ReactiveOverride(**drive)
         lp = LP_GOAL_U5 if config.endswith('+goal-u5') else LP_GOAL if config.endswith('+goal') else LP_CORRIDOR if config.endswith('-corr') else LP
         if wide:
             lp = dict(lp, **LP_WIDE)
@@ -140,6 +180,8 @@ def run(job):
                             proximity_m=PROXIMITY, map_pose=map_pose, backoff=backoff,
                             map_source='cells' if '+cells' in flags else 'profile')
     res.moving, res.stops_min = smoothness(res)
+    res.pivots_min, res.pdp_min, res.wflips_min = (turning(res, override.modes) if config != 'polar'
+                                                   else (np.nan, np.nan, np.nan))
     res.trace = None                                  # not picklable back through the pool, not needed
     return job[0], plant, scenario, seed, res
 
@@ -163,7 +205,8 @@ def main():
         out = pool.map(run, jobs)
     rows = []
     print(f"{'config':12s} {'plant':12s} {'done':>7s} {'hits':>5s} {'t_p50':>6s} {'xtrack_p95':>10s} "
-          f"{'clear_min':>9s} {'stalled':>7s} {'replans':>7s} {'moving':>6s} {'stops/min':>9s}")
+          f"{'clear_min':>9s} {'stalled':>7s} {'replans':>7s} {'moving':>6s} {'stops/min':>9s} "
+          f"{'pivots/min':>10s} {'pdp/min':>7s} {'wflips/min':>10s}")
     for c in a.configs.split(','):
         for p in a.plants.split(','):
             rs = [r for (cc, pp, _s, _i, r) in out if cc == c and pp == p]
@@ -176,10 +219,13 @@ def main():
             rp = sum(r.replans for r in rs)
             mv = np.median([r.moving for r in rs])
             sm = np.median([r.stops_min for r in rs])
+            # means: only the scenarios that turn back pivot at all, the median is 0
+            pv, pdp, wf = (np.mean([getattr(r, k) for r in rs]) for k in ('pivots_min', 'pdp_min', 'wflips_min'))
             print(f'{c:12s} {p:12s} {done:3d}/{len(rs):<3d} {hits:5d} {t50:6.0f} {x95:10.2f} {cmin:9.2f} '
-                  f'{st:7.1f} {rp:7d} {100 * mv:5.0f}% {sm:9.1f}')
+                  f'{st:7.1f} {rp:7d} {100 * mv:5.0f}% {sm:9.1f} {pv:10.1f} {pdp:7.1f} {wf:10.1f}')
             rows.append(dict(config=c, plant=p, done=done, n=len(rs), hits=hits, t_p50=t50, xtrack_p95=x95,
-                             clearance_min=cmin, stalled_p50=st, replans=rp, moving=mv, stops_per_min=sm))
+                             clearance_min=cmin, stalled_p50=st, replans=rp, moving=mv, stops_per_min=sm,
+                             pivots_per_min=pv, pdp_per_min=pdp, wflips_per_min=wf))
     if a.fails:
         for c, p, s, i, r in out:
             if not r.completed or r.hit:
