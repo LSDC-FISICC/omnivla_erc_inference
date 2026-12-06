@@ -748,9 +748,14 @@ class ExploreSearchMission:
             turn = _wrap(ang - self._fwd_dir[1])
             if abs(turn) < math.radians(40.0):          # half-way each second: one odd profile does not swing it
                 ang = self._fwd_dir[1] + 0.5 * turn
-        if not self._leads_to_unseen(x, y, ang, got[1]):
-            return keep
-        if p['turn_preference'] in ('right', 'left') and self._back_on_trail(x, y, ang):
+        if p['turn_preference'] in ('right', 'left'):
+            # new ground = not the way it came (its last crumbs_m). Not "unseen in the map": the depth
+            # model draws a band across an empty corridor at ~2 m now and then, the map took it for a
+            # wall, and on 15-oct the rover turned right into the corridor's side wall for 15 s with
+            # the corridor ahead open (mission_1015_2104_reactivo, 6 s)
+            if self._back_on_trail(x, y, ang):
+                return keep
+        elif not self._leads_to_unseen(x, y, ang, got[1]):
             return keep
         reach = max(1.0, min(p['forward_reach_m'], got[1] - 0.5))
         if self._route_kind != FORWARD:
